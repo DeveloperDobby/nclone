@@ -6,7 +6,7 @@ import (
 
 	"github.com/rclone/rclone/fstest/fstests"
 
-	"nclone/internal/notionmock"
+	"github.com/DeveloperDobby/nclone/internal/notionmock"
 )
 
 const testToken = "secret_mockTokenForTests0123456789"

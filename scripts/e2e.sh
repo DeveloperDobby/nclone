@@ -33,14 +33,30 @@ mkdir -p "$W/secret"; printf '%s\r\n' "$token" > "$W/secret/notion_token.txt"   
 export RCLONE_CONFIG_N_TYPE=notion RCLONE_CONFIG_N_TOKEN_FILE="$W/secret/notion_token.txt" RCLONE_CONFIG_N_ROOT_PAGE="$root_page" RCLONE_CONFIG_N_API_URL="$api_url"
 tree() { curl -s "$inspect/tree"; }
 live() { tree | python3 -c '
-import json,sys
+import json,re,sys
 def walk(n, path):
     if n["in_trash"]: return
     if n["kind"]=="child_page":
         for c in n["children"]: walk(c, path+[n["title"]])
     elif n["kind"]!="paragraph":
-        print("/".join(path[1:]+[n["caption"].rsplit(" · ",2)[0]]), n.get("size"), n.get("sha256","")[:12], n["name"], sep="\t")
+        name = re.sub(r" · \d+ bytes · \S+Z( · md5 [0-9a-f]{32})?$", "", n["caption"])
+        print("/".join(path[1:]+[name]), n.get("size"), n.get("sha256","")[:12], n["name"], sep="\t")
 walk(json.load(sys.stdin), [])' | sort; }
+# reqs METHOD REGEX: how many requests the mock has logged that match
+reqs() { curl -s "$inspect/requests" | python3 -c '
+import json,re,sys
+m, p = sys.argv[1], sys.argv[2]
+print(sum(1 for r in json.load(sys.stdin)["requests"] if (m == "" or r["Method"] == m) and re.search(p, r["Path"])))' "$1" "$2"; }
+# blockid PATH: the ID of the block or page at a path below the root page
+blockid() { tree | python3 -c '
+import json,re,sys
+want = sys.argv[1].split("/")
+def walk(n, path):
+    name = n.get("title") if n["kind"] == "child_page" else re.sub(r" · \d+ bytes · \S+Z( · md5 [0-9a-f]{32})?$", "", n.get("caption", ""))
+    here = path + [name]
+    if not n["in_trash"] and here[1:] == want: print(n["id"]); sys.exit(0)
+    for c in n.get("children", []): walk(c, here)
+walk(json.load(sys.stdin), [])' "$1"; }
 
 echo "== 1. source files"
 S="$W/src"; mkdir -p "$S/하위 폴더"
@@ -199,6 +215,64 @@ printf 'e\ne\n\n\n\nn\ny\nq\n' | RCLONE_CONFIG="$W/edit.conf" "$BIN" config > "$
 awk '/^Option token\.$/{f=1} f{print} f && /^Enter a value/{exit}' "$W/edit.txt" > "$W/screen-edit-token.txt"
 check "[ $rc -eq 0 ] && grep -qF 'https://app.notion.com/developers/connections' '$W/screen-edit-token.txt' && grep -qF 'https://www.notion.so/developers/tokens' '$W/screen-edit-token.txt'" "editing an existing remote shows the same links at Option token"
 check "diff <(grep . '$W/edit.conf') <(grep . '$W/edit.conf.before') > /dev/null" "pressing Enter while editing keeps every value (rclone only adds a blank line when it saves)"
+
+echo "== 13. checksums: kept in the caption, compared by check and hashsum without downloading"
+"$BIN" copy "$S" "n:v020" $FILTER -v > "$W/v020-copy.log" 2>&1; rc=$?
+check "[ $rc -eq 0 ]" "copy exit code 0 (was $rc)"
+for f in "보고서 최종 v2.pdf" "photo.png" "하위 폴더/메모.txt"; do
+  want=$(md5sum "$S/$f" | cut -d' ' -f1)
+  check "tree | grep -qF \"· md5 $want\"" "the caption of $f ends with its MD5"
+done
+dl0=$(reqs GET '^/files/')
+"$BIN" check "$S" "n:v020" $FILTER -v > "$W/v020-check.log" 2>&1; rc=$?
+check "[ $rc -eq 0 ] && grep -q 'Using md5 for hash comparisons' '$W/v020-check.log' && ! grep -q 'No common hash' '$W/v020-check.log'" "check compares MD5 checksums (was $rc)"
+"$BIN" hashsum MD5 "n:v020" > "$W/v020-md5.txt" 2>&1
+(cd "$S" && md5sum "보고서 최종 v2.pdf" "photo.png" "하위 폴더/메모.txt") > "$W/local-md5.txt"
+check "diff <(sort '$W/v020-md5.txt') <(sort '$W/local-md5.txt') > /dev/null" "hashsum MD5 equals md5sum of the local files"
+check "[ \$(reqs GET '^/files/') -eq $dl0 ]" "neither check nor hashsum downloaded anything"
+mkdir -p "$W/differ"; cp -p "$S/photo.png" "$W/differ/photo.png"
+python3 -c 'import sys; b = bytearray(open(sys.argv[1], "rb").read()); b[100] ^= 0xff; open(sys.argv[1], "wb").write(b)' "$W/differ/photo.png"
+"$BIN" check "$W/differ" "n:v020" --one-way > "$W/v020-check-differ.log" 2>&1; rc=$?
+check "[ $rc -ne 0 ] && grep -q 'photo.png: md5 differ' '$W/v020-check-differ.log'" "one changed byte, same size: check finds it by the checksum (was $rc)"
+
+echo "== 14. new times, renames and moves without sending a file again"
+up0=$(reqs POST '^/v1/file_uploads$')
+"$BIN" touch -t 2020-01-02T03:04:05 "n:v020/photo.png" > "$W/touch.log" 2>&1; rc=$?
+"$BIN" lsjson "n:v020/photo.png" > "$W/touch.json" 2>&1
+check "[ $rc -eq 0 ] && grep -q '\"ModTime\":\"2020-01-02T03:04:05Z\"' '$W/touch.json'" "touch sets the time in Notion (was $rc)"
+touch -d '2021-03-04 05:06:07 UTC' "$S/photo.png"
+"$BIN" sync "$S" "n:v020" $FILTER -v > "$W/v020-sync.log" 2>&1; rc=$?
+"$BIN" lsjson "n:v020/photo.png" > "$W/touch2.json" 2>&1
+check "[ $rc -eq 0 ] && grep -q 'Updated modification time in destination' '$W/v020-sync.log' && grep -q '\"ModTime\":\"2021-03-04T05:06:07Z\"' '$W/touch2.json'" "sync after a local touch only updates the time (was $rc)"
+id_photo=$(blockid "v020/photo.png"); id_dir=$(blockid "v020/하위 폴더")
+"$BIN" moveto "n:v020/photo.png" "n:v020/사진.png" -v > "$W/rename.log" 2>&1; rc=$?
+check "[ $rc -eq 0 ] && grep -q 'Moved (server-side)' '$W/rename.log' && [ \"\$(blockid 'v020/사진.png')\" = '$id_photo' ]" "moveto on the same page renames the same block (was $rc)"
+"$BIN" moveto "n:v020/하위 폴더" "n:v020/moved/하위 폴더 2" -v > "$W/dirmove.log" 2>&1; rc=$?
+check "[ $rc -eq 0 ] && grep -q 'Server side directory move succeeded' '$W/dirmove.log' && [ \"\$(blockid 'v020/moved/하위 폴더 2')\" = '$id_dir' ]" "moveto of a folder moves its page (was $rc)"
+check "[ \"\$('$BIN' cat 'n:v020/moved/하위 폴더 2/메모.txt' 2>/dev/null)\" = '메모 내용' ]" "the file in the moved folder reads back"
+"$BIN" lsf -R "n:v020" > "$W/v020-lsf.txt" 2>&1
+check "grep -qx '사진.png' '$W/v020-lsf.txt' && ! grep -qx 'photo.png' '$W/v020-lsf.txt' && grep -qx 'moved/하위 폴더 2/메모.txt' '$W/v020-lsf.txt' && ! grep -q '^하위 폴더/' '$W/v020-lsf.txt'" "the listing shows the new names only"
+up1=$(reqs POST '^/v1/file_uploads$')
+check "[ $up0 -eq $up1 ]" "nothing was uploaded for any of it ($up0 -> $up1 uploads)"
+
+echo "== 15. backend status"
+"$BIN" backend status "n:" > "$W/status.json" 2> "$W/status.err"; rc=$?
+cat "$W/status.json"
+check "[ $rc -eq 0 ] && python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); sys.exit(0 if s[\"ok\"] and s[\"problems\"]==[] and s[\"root_page\"][\"reachable\"] and s[\"max_file_upload_size\"].startswith(\"5 MiB\") and s[\"token\"][\"accepted\"] else 1)' '$W/status.json'" "status: ok, root page reachable, 5 MiB limit (was $rc)"
+REVOKED=ntn_FakeRevokedTokenForE2E_000
+printf '%s\r\n' "$REVOKED" > "$W/secret/old_token.txt"; cp "$W/secret/notion_token.txt" "$W/secret/old_token.txt.txt"
+RCLONE_CONFIG_N_TOKEN_FILE="$W/secret/old_token.txt" "$BIN" backend status "n:" > "$W/status-bad.json" 2>&1; rc=$?
+check "[ $rc -eq 0 ] && grep -q '\"ok\": false' '$W/status-bad.json' && grep -qF 'old_token.txt.txt' '$W/status-bad.json' && grep -q 'hidden its extension' '$W/status-bad.json'" "status names the refused token file and the newer one next to it"
+RCLONE_CONFIG_N_TOKEN_FILE="$W/secret/old_token.txt" "$BIN" lsf "n:" > "$W/lsf-bad.log" 2>&1; rc=$?
+check "[ $rc -ne 0 ] && grep -qF 'old_token.txt.txt' '$W/lsf-bad.log'" "an ordinary command gives the same hint"
+check "! grep -q -e '$token' -e '$REVOKED' '$W/status.json' '$W/status-bad.json' '$W/lsf-bad.log'" "no token is shown"
+
+echo "== 16. version --check asks for the latest nclone release"
+NCLONE_RELEASES_URL="$inspect/releases/latest" "$BIN" version --check > "$W/version-check.txt" 2>&1; rc=$?
+cat "$W/version-check.txt"
+check "[ $rc -eq 0 ] && grep -qxF 'yours:  $WANT_VERSION' '$W/version-check.txt' && grep -q '^latest: v9.9.9' '$W/version-check.txt' && grep -qF 'upgrade: https://github.com/DeveloperDobby/nclone/releases/tag/v9.9.9' '$W/version-check.txt'" "version --check compares with nclone's latest release"
+"$BIN" purge "n:v020" > /dev/null 2>&1
+check "[ -z \"\$(live)\" ]" "nothing is left"
 
 echo
 echo "work dir: $W"

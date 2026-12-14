@@ -15,8 +15,9 @@ var (
 	hex32Re = regexp.MustCompile(`^[0-9a-fA-F]{32}$`)
 	peekRe  = regexp.MustCompile(`[?&]p=([0-9a-fA-F-]{32,36})(?:&|$)`)
 	extRe   = regexp.MustCompile(`^\.[A-Za-z0-9]{1,16}$`)
-	// " · 123 bytes · 2026-12-10T12:05:05Z" at the very end of a caption
-	metaRe = regexp.MustCompile(` · (\d+) bytes · (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)$`)
+	// " · 123 bytes · 2026-12-10T12:05:05Z" at the very end of a caption,
+	// optionally followed by " · md5 " and 32 lower case hex digits
+	metaRe = regexp.MustCompile(` · (\d+) bytes · (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)(?: · md5 ([0-9a-f]{32}))?$`)
 )
 
 const captionTimeFormat = "2006-01-02T15:04:05Z"
@@ -126,6 +127,24 @@ func truncateBytes(s string, limit int) string {
 	return stem + ext
 }
 
+// truncateUnits cuts s to at most limit UTF-16 code units, the way Notion
+// counts the length of text, and keeps the file extension when it can.
+func truncateUnits(s string, limit int) string {
+	if utf16Len(s) <= limit {
+		return s
+	}
+	ext := path.Ext(s)
+	if utf16Len(ext) > 32 || utf16Len(ext) >= limit {
+		ext = ""
+	}
+	stem := []rune(s[:len(s)-len(ext)])
+	room := limit - utf16Len(ext)
+	for utf16Len(string(stem)) > room {
+		stem = stem[:len(stem)-1]
+	}
+	return string(stem) + ext
+}
+
 func lastRune(s string) (rune, int) {
 	for size := 1; size <= 4 && size <= len(s); size++ {
 		b := s[len(s)-size]
@@ -138,20 +157,30 @@ func lastRune(s string) (rune, int) {
 
 // formatCaption builds the caption written under an attachment:
 //
-//	<name> · <size> bytes · <modification time, UTC, to the second>
+//	<name> · <size> bytes · <modification time, UTC, to the second> · md5 <checksum>
 //
 // Notion changes the visible file name (for instance spaces become
-// underscores) and its API returns neither a size nor a modification time, so
-// the caption is what keeps all three.
-func formatCaption(name string, size int64, modTime time.Time) string {
+// underscores) and its API returns no size, modification time or checksum,
+// so the caption is what keeps them. The checksum part is left out when
+// md5sum is empty; captions written before v0.2.0 have none.
+func formatCaption(name string, size int64, modTime time.Time, md5sum string) string {
+	caption := name + " · " + strconv.FormatInt(size, 10) + " bytes · " + captionTime(modTime).Format(captionTimeFormat)
+	if md5sum != "" {
+		caption += " · md5 " + md5sum
+	}
+	return caption
+}
+
+// captionTime is the time a caption keeps: UTC, to the second, with the year
+// kept to four digits so that the caption can be read back.
+func captionTime(modTime time.Time) time.Time {
 	t := modTime.UTC().Truncate(time.Second)
-	// keep the year to four digits so that the caption can be read back
 	if t.Year() < 1 {
 		t = time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC)
 	} else if t.Year() > 9999 {
 		t = time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
 	}
-	return name + " · " + strconv.FormatInt(size, 10) + " bytes · " + t.Format(captionTimeFormat)
+	return t
 }
 
 // captionInfo is what parseCaption recovers from a caption.
@@ -159,6 +188,7 @@ type captionInfo struct {
 	name    string
 	size    int64 // -1 if unknown
 	modTime time.Time
+	md5     string // "" if the caption has none
 	hasMeta bool
 }
 
@@ -178,7 +208,11 @@ func parseCaption(caption string) captionInfo {
 	if err != nil {
 		return info
 	}
-	return captionInfo{name: caption[:loc[0]], size: size, modTime: modTime, hasMeta: true}
+	info = captionInfo{name: caption[:loc[0]], size: size, modTime: modTime, hasMeta: true}
+	if loc[6] >= 0 {
+		info.md5 = caption[loc[6]:loc[7]]
+	}
+	return info
 }
 
 // nameFromURL returns the last path element of a download URL, unescaped.

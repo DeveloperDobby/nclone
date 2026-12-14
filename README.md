@@ -38,7 +38,8 @@ prints `nclone vX.Y.Z (rclone v1.76.1)` followed by details of your system.
 - **Windows:** open Command Prompt in the folder that holds `nclone.exe` and type `nclone ...` (in PowerShell, `.\nclone ...`), or add the folder to your PATH. The program is not code-signed, so if SmartScreen stops it, choose *More info*, then *Run anyway*.
 - **macOS:** the program is not signed, so macOS may refuse to run it. Run `xattr -d com.apple.quarantine nclone` once in its folder.
 - **Linux and macOS:** run it as `./nclone` or put it on your PATH.
-- **Checking the download:** the release page has `SHA256SUMS.txt`. Compare it with `certutil -hashfile FILE SHA256` (Windows), `shasum -a 256 FILE` (macOS) or `sha256sum FILE` (Linux).
+- **Checking the download:** the release page has `SHA256SUMS.txt`. Compare it with `certutil -hashfile FILE SHA256` (Windows), `shasum -a 256 FILE` (macOS) or `sha256sum FILE` (Linux). Each zip also has a build provenance attestation, which shows that it was built from this repository by its release workflow. With the [GitHub CLI](https://cli.github.com/): `gh attestation verify FILE --repo DeveloperDobby/nclone`.
+- **With Go:** `go install github.com/DeveloperDobby/nclone@latest` builds and installs the latest release.
 
 nclone reads and writes rclone's configuration file, `rclone.conf`, so remotes you made with rclone are there in nclone too. `nclone config file` shows where the file is.
 
@@ -96,7 +97,7 @@ nclone check ./my-folder notion:Test --download
 | File, image, video, audio and PDF blocks stored by Notion, directly on a page | Files |
 | Text, tables, databases, linked (external) files, blocks inside other blocks | Not shown, and never changed |
 
-Every file nclone uploads gets a caption such as `report v2.pdf · 3000 bytes · 2026-12-10T12:05:05Z`. Notion renames uploaded files and does not report their size or modification time, so nclone keeps these in the caption. **Do not edit these captions**: a file whose caption was changed is listed under Notion's name, with an unknown size.
+Every file nclone uploads gets a caption such as `report v2.pdf · 3000 bytes · 2026-12-10T12:05:05Z · md5 9e107d9d372bb6826bd81d3542a419d6`. Notion renames uploaded files and does not report their size, modification time or checksum, so nclone keeps these in the caption (files uploaded before v0.2.0 have no `md5` part). **Do not edit these captions**: a file whose caption was changed is listed under Notion's name, with an unknown size.
 
 ## Everyday use
 
@@ -111,7 +112,12 @@ nclone sync gdrive:Reports notion:Inbox --max-size 5Mi --min-size 1b --include-f
 # List, download, compare
 nclone lsl notion:Inbox
 nclone copy notion:Inbox ./downloaded
-nclone check gdrive:Reports notion:Inbox --download
+nclone check gdrive:Reports notion:Inbox                # compares MD5 checksums, downloads nothing
+nclone check onedrive:Reports notion:Inbox --download   # a source without MD5: compares contents
+
+# Rename or move inside Notion: nothing is uploaded again
+nclone moveto "notion:Inbox/report v1.pdf" "notion:Inbox/report final.pdf"
+nclone moveto notion:Inbox/2026 notion:Archive/2026
 ```
 
 - `--max-size 5Mi`: free workspaces accept files up to 5 MiB, paid plans up to 5 GiB. Leave it out on a paid plan.
@@ -125,15 +131,16 @@ Every other rclone command and flag works as described in the [rclone documentat
 ## Good to know
 
 - **Files that Notion won't take** fail one by one while the rest go on: files over the workspace limit, empty files, types that Notion refuses (for example `.hwp`, `.exe` or files without an extension), names too long to fit in a caption, and any file that contains the token nclone is using.
-- **Comparing files.** Notion has no checksums, so nclone treats files with the same size and modification time (to the second) as equal. `check --download` compares contents.
+- **Comparing files.** `copy` and `sync` treat files with the same size and modification time (to the second) as equal. nclone also keeps the MD5 checksum of each file it uploads in the caption, so `check` and `sync --checksum` compare checksums without downloading, when the other side has MD5 too (your disk, Google Drive, S3 and others). With other sources, for files uploaded before v0.2.0, and for a file replaced inside Notion by hand (its old caption stays), use `check --download`.
 - **Replacing and deleting.** A changed file is uploaded as a new block first, and the old block goes to Notion's trash only after that. Every delete moves blocks to Notion's trash, where you can restore them.
+- **Renaming, moving and new times.** Renaming a file inside its folder, or giving it a new modification time (`touch`, or a `sync` that finds only a newer time), rewrites its caption: the file is not uploaded again. Moving a folder moves its page with everything on it. A file moved to another folder is uploaded there and then deleted, because Notion cannot move a block from one page to another.
 - **Folders.** `rmdir` removes only pages that have no blocks at all. The `root_page` page is never removed. `purge` deletes the files and then the empty pages.
 - **Same names.** When a page has several attachments with the same name, all are listed and the topmost is used when that name is looked up. Of pages with the same title, the first is used.
 - **Files attached in Notion by hand** have no caption: they are listed under Notion's name with size -1, and you can download them.
 - **Speed.** Notion's API allows about 3 requests per second, so nclone waits at least 0.34 s between calls; a small file takes about 1.5 s. When Notion asks it to slow down (429), it waits as long as Notion says.
 - **Memory.** Files up to 20 MB are held in memory whole, larger files one 10 MiB part at a time, for each transfer running at once (`--transfers`, 4 by default).
-- **Not available:** moving or copying inside Notion on the server (nclone downloads and uploads again instead), hashes and public links. `mount`, `serve` and `dedupe` have not been tested.
-- **Updating.** There is no `selfupdate` command, because rclone's selfupdate would replace nclone with plain rclone. To update, download the new release and replace the program.
+- **Not available:** copying inside Notion on the server, moving a file to another page on the server (nclone uploads it again instead), and public links. `mount`, `serve` and `dedupe` have not been tested.
+- **Updating.** `nclone version --check` shows whether a newer nclone release exists. There is no `selfupdate` command, because rclone's selfupdate would replace nclone with plain rclone. To update, download the new release and replace the program.
 - **nclone and rclone side by side.** Both use the same `rclone.conf`, but plain rclone cannot use a `notion` remote (`didn't find backend called "notion"`). Use nclone for it.
 
 ## Options
@@ -161,11 +168,13 @@ Change an option with `nclone config update notion OPTION VALUE`, or for one com
 
 ## Troubleshooting
 
+`nclone backend status notion:` checks the token, the `root_page` page and the workspace's upload limit without changing anything in Notion. It never shows the token. `"ok": true` with an empty `"problems"` list means that all of these work.
+
 | Message or symptom | What to do |
 |---|---|
 | `can't read token_file "…"` | There is no file at that path. Check the path shown (drive letter and colon, every backslash). nclone also says so when the path is not a full path. If you moved the file: `nclone config update notion token_file NEW_PATH`. |
 | `token_file must be the path of a text file …` | The token itself was given as `token_file`. Put the token in a file and give the path of that file. |
-| `the Notion token was rejected (401)` | The token is not valid: it was refreshed or deleted, or only part of it was copied. `nclone config redacted notion` shows whether `token` or `token_file` is set; put a freshly copied token there. |
+| `the Notion token was rejected (401)` | The token is not valid: it was refreshed or deleted, or only part of it was copied. The message names the token file and when it last changed, and points out a file with one more `.txt` next to it: with extensions hidden, Windows saves `notion_token.txt` as `notion_token.txt.txt`. Put a freshly copied token in the file that `token_file` names, or point `token_file` at the right file: `nclone config update notion token_file NEW_PATH`. |
 | `is the page shared with the connection?` (404) | The token works, but the page has not been added to the connection: page **•••** menu, **Connections**. |
 | `both token and token_file are set` | Keep only one of them. |
 | The output mentions `Local file system at …` | The remote name in the command is not your Notion remote. |
@@ -177,11 +186,17 @@ Change an option with `nclone config update notion OPTION VALUE`, or for one com
 You need Go. `go.mod` names the Go version used for releases, and Go downloads it by itself (`GOTOOLCHAIN=auto`, the default).
 
 ```
-go test ./backend/notion
+go install github.com/DeveloperDobby/nclone@latest
+```
+
+or, in a copy of this repository:
+
+```
+go test ./...
 go build -trimpath -tags noselfupdate -o nclone .
 ```
 
-`-tags noselfupdate` leaves out the selfupdate command. `bash scripts/build-release.sh v1.2.3` builds the release zips for every platform into `dist/`.
+Release builds use `-tags noselfupdate`, which leaves out rclone's selfupdate command; nclone also removes that command from any other build. `bash scripts/build-release.sh v1.2.3` builds the release zips for every platform into `dist/`.
 
 ## License
 

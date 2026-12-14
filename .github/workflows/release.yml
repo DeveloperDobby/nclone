@@ -7,6 +7,8 @@ on:
 
 permissions:
   contents: write # create the release and upload its files
+  id-token: write # sign the build provenance attestation
+  attestations: write # store it with the repository
 
 concurrency:
   group: release-${{ github.ref }}
@@ -26,7 +28,7 @@ jobs:
           go-version-file: go.mod
 
       - name: Test
-        run: go test ./backend/notion -count=1
+        run: go test ./... -count=1
 
       - name: Build the release archives
         run: bash scripts/build-release.sh "$GITHUB_REF_NAME"
@@ -37,6 +39,11 @@ jobs:
           unzip -q "dist/nclone-${GITHUB_REF_NAME}-linux-amd64.zip" -d "$RUNNER_TEMP"
           BIN="$RUNNER_TEMP/nclone-${GITHUB_REF_NAME}-linux-amd64/nclone" MOCK="$RUNNER_TEMP/notionmock" \
             WANT_VERSION="$GITHUB_REF_NAME" bash scripts/e2e.sh
+
+      - name: Attest build provenance of the zips
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/*.zip
 
       - name: Publish the GitHub release
         env:

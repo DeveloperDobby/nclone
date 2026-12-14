@@ -3,6 +3,8 @@ package notion
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -290,18 +292,28 @@ func (f *Fs) uploadMulti(ctx context.Context, in io.Reader, name string, size, c
 	return id, nil
 }
 
-// upload sends size bytes from in and returns the ID of the finished upload.
-// Nothing is attached yet, so a failure here leaves nothing on any page.
-func (f *Fs) upload(ctx context.Context, in io.Reader, name string, size int64) (string, error) {
+// upload sends size bytes from in and returns the ID of the finished upload
+// and the MD5 checksum of the bytes sent. Nothing is attached yet, so a
+// failure here leaves nothing on any page.
+func (f *Fs) upload(ctx context.Context, in io.Reader, name string, size int64) (id, md5sum string, err error) {
 	chunk := int64(f.opt.ChunkSize)
 	parts := (size + chunk - 1) / chunk
-	if size <= int64(f.opt.UploadCutoff) || parts < 2 {
-		return f.uploadSingle(ctx, in, name, size)
+	single := size <= int64(f.opt.UploadCutoff) || parts < 2
+	if !single && parts > maxParts {
+		return "", "", fserrors.NoRetryError(fmt.Errorf("file needs %d parts but Notion allows %d: increase chunk_size", parts, maxParts))
 	}
-	if parts > maxParts {
-		return "", fserrors.NoRetryError(fmt.Errorf("file needs %d parts but Notion allows %d: increase chunk_size", parts, maxParts))
+	// Every byte is read exactly once, so the checksum is of what was sent.
+	hasher := md5.New()
+	in = io.TeeReader(in, hasher)
+	if single {
+		id, err = f.uploadSingle(ctx, in, name, size)
+	} else {
+		id, err = f.uploadMulti(ctx, in, name, size, chunk, int(parts))
 	}
-	return f.uploadMulti(ctx, in, name, size, chunk, int(parts))
+	if err != nil {
+		return "", "", err
+	}
+	return id, hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
 // findAttached returns the last block on the page that carries the caption.
@@ -378,8 +390,9 @@ func (f *Fs) attach(ctx context.Context, pageID, uploadID, caption string) (*blo
 // looking for an attachment of the same name.
 func (f *Fs) putNew(ctx context.Context, in io.Reader, remote string, size int64, modTime time.Time) (*Object, error) {
 	name := f.opt.Enc.FromStandardName(path.Base(remote))
-	// The caption has to fit in one text item, whatever the size turns out to be.
-	if utf16Len(formatCaption(name, 1<<62, modTime)) > richTextMaxUnits {
+	// The caption has to fit in one text item, whatever the size turns out to
+	// be. The checksum is left out of a caption it would make too long.
+	if utf16Len(formatCaption(name, 1<<62, modTime, "")) > richTextMaxUnits {
 		return nil, fserrors.NoRetryError(errors.New("file name is too long to be kept in a Notion caption"))
 	}
 	if size == 0 {
@@ -407,11 +420,14 @@ func (f *Fs) putNew(ctx context.Context, in io.Reader, remote string, size int64
 	if err != nil {
 		return nil, err
 	}
-	uploadID, err := f.upload(ctx, in, name, size)
+	uploadID, md5sum, err := f.upload(ctx, in, name, size)
 	if err != nil {
 		return nil, err
 	}
-	caption := formatCaption(name, size, modTime)
+	caption := formatCaption(name, size, modTime, md5sum)
+	if utf16Len(caption) > richTextMaxUnits {
+		caption = formatCaption(name, size, modTime, "")
+	}
 	b, err := f.attach(ctx, dirID, uploadID, caption)
 	if err != nil {
 		if isStatus(err, http.StatusNotFound) || isStatus(err, http.StatusBadRequest) {
@@ -427,7 +443,10 @@ func (f *Fs) putNew(ctx context.Context, in io.Reader, remote string, size int64
 		return nil, errors.New("notion attached the file but returned no block ID")
 	}
 	info := parseCaption(caption)
-	o := &Object{fs: f, remote: remote, id: b.ID, size: info.size, modTime: info.modTime, hasMeta: true}
+	o := &Object{fs: f, remote: remote, id: b.ID, kind: b.Type, name: name, size: info.size, modTime: info.modTime, md5: info.md5, hasMeta: true}
+	if o.kind == "" {
+		o.kind = "file"
+	}
 	if att := b.attachment(); att != nil && att.Type == "file" && att.File != nil {
 		o.url, o.urlExpiry = att.File.URL, parseTime(att.File.ExpiryTime)
 	}

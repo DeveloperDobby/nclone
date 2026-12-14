@@ -38,7 +38,8 @@ nclone version
 - **Windows:** `nclone.exe`가 있는 폴더에서 명령 프롬프트를 열고 `nclone ...`으로 실행합니다(PowerShell에서는 `.\nclone ...`). 폴더를 PATH에 넣어도 됩니다. 코드 서명이 없는 프로그램이라 SmartScreen이 막으면 *추가 정보*, *실행*을 누르세요.
 - **macOS:** 서명이 없어 macOS가 실행을 막을 수 있습니다. 그 폴더에서 `xattr -d com.apple.quarantine nclone`을 한 번 실행하세요.
 - **Linux와 macOS:** `./nclone`으로 실행하거나 PATH에 넣으세요.
-- **내려받은 파일 확인:** 릴리스 페이지의 `SHA256SUMS.txt`와 비교합니다. Windows는 `certutil -hashfile 파일 SHA256`, macOS는 `shasum -a 256 파일`, Linux는 `sha256sum 파일`.
+- **내려받은 파일 확인:** 릴리스 페이지의 `SHA256SUMS.txt`와 비교합니다. Windows는 `certutil -hashfile 파일 SHA256`, macOS는 `shasum -a 256 파일`, Linux는 `sha256sum 파일`. 각 zip에는 이 저장소의 릴리스 워크플로가 빌드했다는 출처 증명(build provenance attestation)도 붙어 있습니다. [GitHub CLI](https://cli.github.com/)로 `gh attestation verify 파일 --repo DeveloperDobby/nclone`을 실행하면 확인됩니다.
+- **Go가 있다면:** `go install github.com/DeveloperDobby/nclone@latest`로 최신 릴리스를 빌드해 설치합니다.
 
 nclone은 rclone의 설정 파일인 `rclone.conf`를 그대로 씁니다. 그래서 rclone으로 만들어 둔 리모트가 nclone에도 보입니다. 설정 파일 위치는 `nclone config file`로 볼 수 있습니다.
 
@@ -96,7 +97,7 @@ nclone check ./my-folder notion:Test --download
 | 페이지 바로 아래에 있고 Notion이 보관하는 파일, 이미지, 동영상, 오디오, PDF 블록 | 파일 |
 | 글, 표, 데이터베이스, 외부 링크로 건 파일, 다른 블록 안의 블록 | 보이지 않으며 건드리지도 않음 |
 
-nclone이 올린 파일에는 `report v2.pdf · 3000 bytes · 2026-12-10T12:05:05Z` 같은 캡션이 붙습니다. Notion은 올린 파일의 이름을 바꾸고 크기와 수정 시각을 알려 주지 않기 때문에, nclone이 이 정보를 캡션에 적어 둡니다. **이 캡션은 고치지 마세요.** 캡션이 바뀐 파일은 Notion이 붙인 이름으로, 크기를 모르는 파일로 보입니다.
+nclone이 올린 파일에는 `report v2.pdf · 3000 bytes · 2026-12-10T12:05:05Z · md5 9e107d9d372bb6826bd81d3542a419d6` 같은 캡션이 붙습니다. Notion은 올린 파일의 이름을 바꾸고 크기, 수정 시각, 체크섬을 알려 주지 않기 때문에, nclone이 이 정보를 캡션에 적어 둡니다(v0.2.0 전에 올린 파일에는 `md5` 부분이 없습니다). **이 캡션은 고치지 마세요.** 캡션이 바뀐 파일은 Notion이 붙인 이름으로, 크기를 모르는 파일로 보입니다.
 
 ## 평소 사용법
 
@@ -111,7 +112,12 @@ nclone sync gdrive:보고서 notion:받은파일 --max-size 5Mi --min-size 1b --
 # 목록, 내려받기, 비교
 nclone lsl notion:받은파일
 nclone copy notion:받은파일 ./내려받기
-nclone check gdrive:보고서 notion:받은파일 --download
+nclone check gdrive:보고서 notion:받은파일                # MD5 체크섬으로 비교, 내려받지 않음
+nclone check onedrive:보고서 notion:받은파일 --download   # MD5가 없는 원본: 내용을 비교
+
+# Notion 안에서 이름 바꾸기와 옮기기: 다시 올리지 않음
+nclone moveto "notion:받은파일/보고서 v1.pdf" "notion:받은파일/보고서 최종.pdf"
+nclone moveto notion:받은파일/2026 notion:보관/2026
 ```
 
 - `--max-size 5Mi`: 무료 워크스페이스는 파일 하나에 5 MiB, 유료 요금제는 5 GiB까지 받습니다. 유료 요금제라면 빼세요.
@@ -125,15 +131,16 @@ nclone check gdrive:보고서 notion:받은파일 --download
 ## 알아 둘 점
 
 - **Notion이 받지 않는 파일**은 그 파일만 실패하고 나머지는 계속 진행합니다. 워크스페이스 한도를 넘는 파일, 빈 파일, Notion이 거부하는 형식(예: `.hwp`, `.exe`, 확장자가 없는 파일), 캡션에 들어가지 않을 만큼 긴 이름, 그리고 nclone이 쓰고 있는 토큰이 들어 있는 파일이 그렇습니다.
-- **같은 파일인지 판단.** Notion에는 체크섬이 없어서 크기와 수정 시각(초 단위)이 같으면 같은 파일로 봅니다. 내용까지 비교하려면 `check --download`를 쓰세요.
+- **같은 파일인지 판단.** `copy`와 `sync`는 크기와 수정 시각(초 단위)이 같으면 같은 파일로 봅니다. nclone은 올린 파일의 MD5 체크섬도 캡션에 적어 두므로, 상대 쪽에도 MD5가 있으면(내 디스크, Google Drive, S3 등) `check`와 `sync --checksum`이 내려받지 않고 체크섬으로 비교합니다. 그 밖의 원본, v0.2.0 전에 올린 파일, Notion에서 손으로 바꿔 넣은 파일(옛 캡션이 그대로 남음)은 `check --download`로 비교하세요.
 - **교체와 삭제.** 바뀐 파일은 새 블록으로 먼저 올리고, 그다음에 옛 블록을 Notion 휴지통으로 보냅니다. 삭제는 모두 Notion 휴지통으로 보내는 것이라 Notion에서 되살릴 수 있습니다.
+- **이름 바꾸기, 옮기기, 시각 바꾸기.** 같은 폴더 안에서 파일 이름을 바꾸거나 수정 시각만 바꿀 때(`touch`, 또는 시각만 달라진 파일을 `sync`할 때)는 캡션만 고치고 파일을 다시 올리지 않습니다. 폴더를 옮기면 그 페이지가 내용째 옮겨집니다. 다른 폴더로 옮기는 파일은 그곳에 올린 뒤 원래 것을 지웁니다. Notion에는 블록을 다른 페이지로 옮기는 기능이 없기 때문입니다.
 - **폴더.** `rmdir`은 블록이 하나도 없는 페이지만 지웁니다. `root_page` 페이지는 절대 지우지 않습니다. `purge`는 파일을 지운 뒤 빈 페이지를 지웁니다.
 - **이름이 같은 것.** 한 페이지에 이름이 같은 첨부가 여럿이면 목록에는 모두 나오고, 그 이름으로 찾을 때는 가장 위의 것을 씁니다. 제목이 같은 페이지는 첫 번째 것을 씁니다.
 - **Notion에서 직접 첨부한 파일**은 캡션이 없어서 Notion이 붙인 이름과 크기 -1로 보이며, 내려받을 수 있습니다.
 - **속도.** Notion API는 초당 3회 정도의 요청만 받으므로 nclone은 요청 사이를 0.34초 이상 띄웁니다. 작은 파일 하나에 1.5초쯤 걸립니다. Notion이 속도를 늦추라고 하면(429) Notion이 알려 준 시간만큼 기다립니다.
 - **메모리.** 20 MB 이하 파일은 통째로, 그보다 큰 파일은 10 MiB 조각 하나씩 메모리에 올립니다. 동시에 전송하는 파일 수(`--transfers`, 기본 4)만큼 곱해집니다.
-- **안 되는 것:** Notion 안에서 서버가 직접 하는 이동과 복사(대신 내려받아 다시 올림), 해시, 공개 링크. `mount`, `serve`, `dedupe`는 시험하지 않았습니다.
-- **업데이트.** `selfupdate` 명령은 없습니다. rclone의 selfupdate는 nclone을 일반 rclone으로 바꿔 버리기 때문입니다. 새 릴리스를 내려받아 프로그램 파일을 바꾸면 됩니다.
+- **안 되는 것:** Notion 안에서 서버가 직접 하는 복사, 다른 페이지로의 파일 이동(대신 다시 올림), 공개 링크. `mount`, `serve`, `dedupe`는 시험하지 않았습니다.
+- **업데이트.** `nclone version --check`로 더 새로운 nclone 릴리스가 있는지 볼 수 있습니다. `selfupdate` 명령은 없습니다. rclone의 selfupdate는 nclone을 일반 rclone으로 바꿔 버리기 때문입니다. 새 릴리스를 내려받아 프로그램 파일을 바꾸면 됩니다.
 - **rclone과 함께 쓸 때.** 둘이 같은 `rclone.conf`를 쓰지만 일반 rclone은 `notion` 리모트를 쓸 수 없습니다(`didn't find backend called "notion"`). 그 리모트는 nclone으로 쓰세요.
 
 ## 설정 항목
@@ -161,11 +168,13 @@ nclone check gdrive:보고서 notion:받은파일 --download
 
 ## 문제 해결
 
+`nclone backend status notion:`은 Notion에서 아무것도 바꾸지 않고 토큰, `root_page` 페이지, 워크스페이스의 업로드 한도를 확인합니다. 토큰은 보여 주지 않습니다. `"ok": true`이고 `"problems"` 목록이 비어 있으면 모두 정상입니다.
+
 | 메시지나 증상 | 해결 |
 |---|---|
 | `can't read token_file "…"` | 그 경로에 파일이 없습니다. 나온 경로를 확인하세요(드라이브 문자와 콜론, 모든 역슬래시). 전체 경로가 아니면 그 사실도 알려 줍니다. 파일을 옮겼다면 `nclone config update notion token_file 새경로`. |
 | `token_file must be the path of a text file …` | `token_file`에 토큰 자체를 넣었습니다. 토큰을 파일에 넣고 그 파일의 경로를 넣으세요. |
-| `the Notion token was rejected (401)` | 토큰이 유효하지 않습니다. 재발급되었거나 지워졌거나, 일부만 복사된 경우입니다. `nclone config redacted notion`으로 `token`과 `token_file` 중 어느 쪽이 설정되어 있는지 보고, 그쪽에 새로 복사한 토큰을 넣으세요. |
+| `the Notion token was rejected (401)` | 토큰이 유효하지 않습니다. 재발급되었거나 지워졌거나, 일부만 복사된 경우입니다. 메시지에 토큰 파일의 경로와 마지막 수정 시각이 나오고, 옆에 `.txt`가 하나 더 붙은 파일이 있으면 그것도 알려 줍니다. 확장자를 숨긴 Windows에서는 `notion_token.txt`로 저장한 파일이 `notion_token.txt.txt`가 되기 때문입니다. `token_file`이 가리키는 파일에 새로 복사한 토큰을 넣거나, `nclone config update notion token_file 새경로`로 맞는 파일을 가리키게 하세요. |
 | `is the page shared with the connection?` (404) | 토큰은 맞지만 페이지에 연결이 추가되지 않았습니다. 페이지 **•••** 메뉴, **연결**에서 추가하세요. |
 | `both token and token_file are set` | 둘 중 하나만 남기세요. |
 | 출력에 `Local file system at …`이 보임 | 명령의 리모트 이름이 Notion 리모트가 아닙니다. |
@@ -177,11 +186,17 @@ nclone check gdrive:보고서 notion:받은파일 --download
 Go가 필요합니다. 릴리스에 쓰는 Go 버전은 `go.mod`에 적혀 있고, Go가 알아서 그 버전을 내려받습니다(기본값 `GOTOOLCHAIN=auto`).
 
 ```
-go test ./backend/notion
+go install github.com/DeveloperDobby/nclone@latest
+```
+
+또는 이 저장소를 내려받은 폴더에서:
+
+```
+go test ./...
 go build -trimpath -tags noselfupdate -o nclone .
 ```
 
-`-tags noselfupdate`는 selfupdate 명령을 뺍니다. `bash scripts/build-release.sh v1.2.3`은 모든 플랫폼의 릴리스 zip을 `dist/`에 만듭니다.
+릴리스 빌드는 rclone의 selfupdate 명령을 빼는 `-tags noselfupdate`를 씁니다. 다른 방법으로 빌드해도 nclone이 그 명령을 없앱니다. `bash scripts/build-release.sh v1.2.3`은 모든 플랫폼의 릴리스 zip을 `dist/`에 만듭니다.
 
 ## 라이선스
 

@@ -13,13 +13,14 @@
 // inside other blocks) is left alone and is not visible through rclone.
 //
 // Notion shows its own version of a file name (spaces become underscores, for
-// instance) and its API returns neither a size nor a modification time for an
+// instance) and its API returns no size, modification time or checksum for an
 // attachment. The backend therefore writes a caption under every file it
 // attaches,
 //
-//	<name> · <size> bytes · <modification time, UTC>
+//	<name> · <size> bytes · <modification time, UTC> · md5 <checksum>
 //
-// and reads name, size and time back from it.
+// and reads them back from it. Renaming a file on its page and changing its
+// time rewrite the caption; moving a directory moves its page.
 package notion
 
 import (
@@ -75,8 +76,9 @@ const (
 	defaultChunkSize = 10 * fs.Mebi
 	maxParts         = 10000
 
-	fileNameMaxBytes = 900  // file name accepted when an upload is created
-	richTextMaxUnits = 2000 // UTF-16 code units in one rich text item
+	fileNameMaxBytes  = 900  // file name accepted when an upload is created
+	shownNameMaxUnits = 100  // name of a file block, when it is changed
+	richTextMaxUnits  = 2000 // UTF-16 code units in one rich text item
 )
 
 // Register with Fs
@@ -85,6 +87,7 @@ func init() {
 		Name:        "notion",
 		Description: "Notion pages (files stored as attachments)",
 		NewFs:       NewFs,
+		CommandHelp: commandHelp,
 		Overview:    &overview.BackendConfig{Backend: "notion", Name: "Notion"},
 		Options: []fs.Option{{
 			Name: "token_file",
@@ -188,7 +191,8 @@ type Fs struct {
 	rootPageID string             // ID of the page configured as root_page
 	dirCache   *dircache.DirCache // maps directories to page IDs
 
-	secrets [][]byte // the token as it could appear in a file: never uploaded
+	secrets   [][]byte // the token as it could appear in a file: never uploaded
+	tokenFile string   // where the token was read from, "" if it was typed in
 
 	attachMu sync.Mutex // one attach at a time: appends to a page do not overlap
 
@@ -202,8 +206,11 @@ type Object struct {
 	fs      *Fs
 	remote  string
 	id      string    // ID of the block holding the file
+	kind    string    // type of that block: file, image, video, audio or pdf
+	name    string    // the name as kept in the caption, "" without one
 	size    int64     // -1 if the attachment carries no size
 	modTime time.Time // from the caption, or the time the block was made
+	md5     string    // MD5 checksum from the caption, "" if it has none
 	hasMeta bool      // name, size and time come from a caption written by this backend
 
 	urlMu     sync.Mutex
@@ -334,7 +341,8 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	// Values typed at an rclone config prompt are stored as typed, quotes
 	// included, so quotes around them are removed here.
 	token := unquote(strings.TrimSpace(opt.Token))
-	if tokenFile := strings.TrimSpace(opt.TokenFile); tokenFile != "" {
+	tokenFile := unquote(strings.TrimSpace(opt.TokenFile))
+	if tokenFile != "" {
 		if token != "" {
 			return nil, errors.New("notion: both token and token_file are set: use one of them")
 		}
@@ -381,6 +389,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		dlPacer:    fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(downloadMinSleep), pacer.MaxSleep(downloadMaxSleep), pacer.DecayConstant(decayConstant))),
 		rootPageID: rootPageID,
 		secrets:    tokenForms(token),
+		tokenFile:  tokenFile,
 	}
 	f.srv.SetHeader("Authorization", "Bearer "+token)
 	f.srv.SetHeader("Notion-Version", opt.NotionVersion)
@@ -428,6 +437,8 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 // explain adds a hint to the errors people meet first.
 func (f *Fs) explain(err error) error {
 	switch {
+	case isStatus(err, http.StatusUnauthorized):
+		return fmt.Errorf("notion: %w%s", err, f.tokenHint())
 	case isStatus(err, http.StatusNotFound):
 		return fmt.Errorf("notion: %w (is the page shared with the connection? open the page menu, Connections, and add it)", err)
 	case isStatus(err, http.StatusForbidden):
@@ -453,8 +464,10 @@ func (f *Fs) Features() *fs.Features { return f.features }
 // Precision of the modification times: they are kept to the second.
 func (f *Fs) Precision() time.Duration { return time.Second }
 
-// Hashes returns the supported hash sets: Notion provides none.
-func (f *Fs) Hashes() hash.Set { return hash.Set(hash.None) }
+// Hashes returns the supported hash sets. Notion provides none: the MD5
+// checksum is the one nclone works out while uploading and keeps in the
+// caption.
+func (f *Fs) Hashes() hash.Set { return hash.Set(hash.MD5) }
 
 // DirCacheFlush resets the directory cache
 func (f *Fs) DirCacheFlush() { f.dirCache.ResetRoot() }
@@ -574,6 +587,7 @@ func (f *Fs) objectFromBlock(dir string, b *block) *Object {
 	o := &Object{
 		fs:        f,
 		id:        b.ID,
+		kind:      b.Type,
 		size:      -1,
 		modTime:   parseTime(b.CreatedTime),
 		url:       att.File.URL,
@@ -581,7 +595,8 @@ func (f *Fs) objectFromBlock(dir string, b *block) *Object {
 	}
 	name := ""
 	if info := parseCaption(plainText(att.Caption)); info.hasMeta {
-		name, o.size, o.modTime, o.hasMeta = info.name, info.size, info.modTime, true
+		name, o.size, o.modTime, o.md5, o.hasMeta = info.name, info.size, info.modTime, info.md5, true
+		o.name = name
 	} else if name = att.Name; name == "" {
 		name = nameFromURL(att.File.URL)
 	}
@@ -718,10 +733,152 @@ func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options .
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Moving without sending the data again
+// ---------------------------------------------------------------------------
+
+// sameConnection reports whether other reaches Notion with the same token, so
+// that what one of them found can be changed through the other.
+func (f *Fs) sameConnection(other *Fs) bool {
+	return other != nil && other.opt.APIURL == f.opt.APIURL && other.rootPageID == f.rootPageID &&
+		len(other.secrets) > 0 && len(f.secrets) > 0 && bytes.Equal(other.secrets[0], f.secrets[0])
+}
+
+// shownFileName is the name Notion shows on a file block, which may be at most
+// 100 characters long and may not contain path separators.
+func shownFileName(name string) string {
+	name = strings.NewReplacer("/", "_", `\`, "_").Replace(name)
+	return truncateUnits(name, shownNameMaxUnits)
+}
+
+// Move renames a file that stays on the same page, without sending it again:
+// its caption, and the name Notion shows, are rewritten.
+//
+// Notion has no way to move a block to another page, so a file that changes
+// directory is copied and then deleted by rclone, as is an attachment
+// without a caption written by nclone, whose caption may be a person's text.
+func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
+	srcObj, ok := src.(*Object)
+	if !ok || !srcObj.hasMeta || !f.sameConnection(srcObj.fs) {
+		return nil, fs.ErrorCantMove
+	}
+	srcDir, _ := dircache.SplitPath(srcObj.remote)
+	srcDirID, err := srcObj.fs.dirCache.FindDir(ctx, srcDir, false)
+	if err != nil {
+		return nil, err
+	}
+	leaf, dstDirID, err := f.dirCache.FindPath(ctx, remote, false)
+	if errors.Is(err, fs.ErrorDirNotFound) {
+		return nil, fs.ErrorCantMove // a page that does not exist yet is another page
+	}
+	if err != nil {
+		return nil, err
+	}
+	if dstDirID != srcDirID {
+		return nil, fs.ErrorCantMove
+	}
+	name := f.opt.Enc.FromStandardName(leaf)
+	md5sum := srcObj.md5
+	caption := formatCaption(name, srcObj.size, srcObj.modTime, md5sum)
+	if utf16Len(caption) > richTextMaxUnits {
+		md5sum = ""
+		caption = formatCaption(name, srcObj.size, srcObj.modTime, md5sum)
+	}
+	if utf16Len(caption) > richTextMaxUnits {
+		return nil, fserrors.NoRetryError(errors.New("file name is too long to be kept in a Notion caption"))
+	}
+	b, err := f.updateAttachment(ctx, srcObj.id, srcObj.kind, caption, shownFileName(name))
+	if isStatus(err, http.StatusBadRequest) && srcObj.kind == "file" {
+		// The caption is what names the file for nclone; the name Notion
+		// shows is a nicety, and its rules are not all documented.
+		fs.Debugf(srcObj, "Notion refused the new shown name, renaming through the caption only: %v", err)
+		b, err = f.updateAttachment(ctx, srcObj.id, srcObj.kind, caption, "")
+	}
+	if err != nil {
+		return nil, f.explain(err)
+	}
+	dst := &Object{
+		fs:      f,
+		remote:  remote,
+		id:      srcObj.id,
+		kind:    srcObj.kind,
+		name:    name,
+		size:    srcObj.size,
+		modTime: srcObj.modTime,
+		md5:     md5sum,
+		hasMeta: true,
+	}
+	if att := b.attachment(); att != nil && att.Type == "file" && att.File != nil && att.File.URL != "" {
+		dst.url, dst.urlExpiry = att.File.URL, parseTime(att.File.ExpiryTime)
+	}
+	return dst, nil
+}
+
+// DirMove moves a directory without sending its files again: its page is
+// moved under the new parent page and given the new title.
+//
+// If it isn't possible then return fs.ErrorCantDirMove
+//
+// If destination exists then return fs.ErrorDirExists
+func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string) error {
+	srcFs, ok := src.(*Fs)
+	if !ok || !f.sameConnection(srcFs) {
+		return fs.ErrorCantDirMove
+	}
+	srcPath, dstPath := path.Join(srcFs.root, srcRemote), path.Join(f.root, dstRemote)
+	switch {
+	case srcPath == "":
+		return fs.ErrorCantDirMove // the page configured as root_page stays where it is
+	case dstPath == "" || dstPath == srcPath:
+		return fs.ErrorDirExists
+	case strings.HasPrefix(dstPath, srcPath+"/"):
+		return fs.ErrorCantDirMove // into itself: rclone reports the overlap
+	}
+	srcID, srcParentID, srcLeaf, dstParentID, dstLeaf, err := f.dirCache.DirMove(ctx, srcFs.dirCache, srcFs.root, srcRemote, f.root, dstRemote)
+	if err != nil {
+		return f.explain(err)
+	}
+	if srcID == f.rootPageID {
+		return fs.ErrorCantDirMove
+	}
+	title := f.opt.Enc.FromStandardName(dstLeaf)
+	if utf16Len(title) > richTextMaxUnits {
+		return fserrors.NoRetryError(fmt.Errorf("directory name is too long for a Notion page title (%d characters at most)", richTextMaxUnits))
+	}
+	moved := false
+	if dstParentID != srcParentID {
+		if err := f.movePage(ctx, srcID, dstParentID); err != nil {
+			srcFs.dirCache.FlushDir(srcRemote) // after some errors it is not known where the page is
+			return f.explain(err)
+		}
+		moved = true
+	}
+	if dstLeaf != srcLeaf {
+		if err := f.setPageTitle(ctx, srcID, title); err != nil {
+			err = f.explain(err)
+			if moved {
+				// Put it back, so that the directory is either moved and
+				// renamed or not touched at all.
+				if backErr := f.movePage(ctx, srcID, srcParentID); backErr != nil {
+					srcFs.dirCache.FlushDir(srcRemote)
+					return fmt.Errorf("the page was moved but could not be renamed (%w), and moving it back failed too: %v", err, backErr)
+				}
+			}
+			return err
+		}
+	}
+	srcFs.dirCache.FlushDir(srcRemote)
+	f.dirCache.FlushDir(dstRemote)
+	return nil
+}
+
 // Check the interfaces are satisfied
 var (
 	_ fs.Fs              = (*Fs)(nil)
 	_ fs.DirCacheFlusher = (*Fs)(nil)
+	_ fs.Mover           = (*Fs)(nil)
+	_ fs.DirMover        = (*Fs)(nil)
+	_ fs.Commander       = (*Fs)(nil)
 	_ dircache.DirCacher = (*Fs)(nil)
 	_ fs.Object          = (*Object)(nil)
 	_ fs.IDer            = (*Object)(nil)

@@ -2,7 +2,9 @@
 // binary can be tried end to end without a Notion account.
 //
 // It prints the settings to use and serves two addresses: the mock API, and
-// an inspection address whose /tree shows what is on the root page.
+// an inspection address whose /tree shows what is on the root page. The
+// inspection address also answers /releases/latest the way GitHub does, for
+// "nclone version --check" with NCLONE_RELEASES_URL pointing at it.
 package main
 
 import (
@@ -15,7 +17,7 @@ import (
 	"os"
 	"os/signal"
 
-	"nclone/internal/notionmock"
+	"github.com/DeveloperDobby/nclone/internal/notionmock"
 )
 
 func main() {
@@ -23,6 +25,7 @@ func main() {
 	strict := flag.Bool("strict-types", true, "refuse file types the documentation does not list")
 	maxUpload := flag.Int64("max-upload", 5*notionmock.MiB, "workspace file size limit in bytes (5 MiB is a free workspace)")
 	inspect := flag.String("inspect", "127.0.0.1:0", "address of the inspection server")
+	latest := flag.String("latest-release", "v9.9.9", "tag answered at /releases/latest")
 	flag.Parse()
 
 	mock := notionmock.New(*token)
@@ -45,6 +48,15 @@ func main() {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"requests":                 mock.Requests(),
 			"token_sent_to_file_store": mock.TokenSentToFileStore(),
+		})
+	})
+	mux.HandleFunc("/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tag_name":     *latest,
+			"html_url":     "https://github.com/DeveloperDobby/nclone/releases/tag/" + *latest,
+			"published_at": "2026-12-15T00:00:00Z",
+			"prerelease":   false,
 		})
 	})
 	go func() { log.Fatal(http.Serve(listener, mux)) }()

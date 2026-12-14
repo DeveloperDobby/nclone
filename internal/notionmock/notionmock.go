@@ -153,6 +153,9 @@ type Server struct {
 	// RejectPartResend answers 400 when a part number is sent a second time;
 	// otherwise the later data replaces the earlier.
 	RejectPartResend bool
+	// RejectNameUpdate answers 400 when an update of a file block sets its
+	// name; otherwise the name is changed as documented.
+	RejectNameUpdate bool
 	// URLTTL is how long a signed download URL works.
 	URLTTL time.Duration
 	// AnnouncedURLTTL is the lifetime reported in expiry_time. Zero means
@@ -646,8 +649,14 @@ func (s *Server) route(r *http.Request, body []byte) (any, *apiError) {
 		return s.getPage(rest[1])
 	case r.Method == http.MethodPost && len(rest) == 1 && rest[0] == "pages":
 		return s.createPage(r, body)
+	case r.Method == http.MethodPatch && len(rest) == 2 && rest[0] == "pages":
+		return s.updatePage(rest[1], r, body)
+	case r.Method == http.MethodPost && len(rest) == 3 && rest[0] == "pages" && rest[2] == "move":
+		return s.movePage(rest[1], r, body)
 	case r.Method == http.MethodGet && len(rest) == 2 && rest[0] == "blocks":
 		return s.getBlock(rest[1])
+	case r.Method == http.MethodPatch && len(rest) == 2 && rest[0] == "blocks":
+		return s.updateBlock(rest[1], r, body)
 	case r.Method == http.MethodDelete && len(rest) == 2 && rest[0] == "blocks":
 		return s.deleteBlock(rest[1])
 	case r.Method == http.MethodGet && len(rest) == 3 && rest[0] == "blocks" && rest[2] == "children":
@@ -825,6 +834,99 @@ func (s *Server) createPage(r *http.Request, body []byte) (any, *apiError) {
 	return s.pageObject(n), nil
 }
 
+// updatePage changes a page's title, the one property a page inside a page
+// has. Other changes are not made by this mock.
+func (s *Server) updatePage(id string, r *http.Request, body []byte) (any, *apiError) {
+	object, e := decodeObject(r, body)
+	if e != nil {
+		return nil, e
+	}
+	n := s.nodes[canonicalID(id)]
+	if n == nil || n.kind != "child_page" {
+		return nil, notFound("page", id)
+	}
+	if e := onlyKeys(object, "body", "properties"); e != nil {
+		return nil, e
+	}
+	if n.inTrash {
+		return nil, invalid("Can't edit page that is archived. You must unarchive the page before editing.")
+	}
+	var properties map[string]json.RawMessage
+	if json.Unmarshal(object["properties"], &properties) != nil || properties == nil {
+		return nil, invalid("body failed validation: body.properties should be an object.")
+	}
+	if e := onlyKeys(properties, "body.properties", "title"); e != nil {
+		return nil, e
+	}
+	var titleProperty map[string]json.RawMessage
+	if json.Unmarshal(properties["title"], &titleProperty) != nil || titleProperty["title"] == nil {
+		return nil, invalid("body failed validation: body.properties.title.title should be defined.")
+	}
+	if e := onlyKeys(titleProperty, "body.properties.title", "title", "type", "id"); e != nil {
+		return nil, e
+	}
+	title, e := parseRichText(titleProperty["title"], "body.properties.title.title")
+	if e != nil {
+		return nil, e
+	}
+	n.title, n.edited = title, s.Now()
+	return s.pageObject(n), nil
+}
+
+// movePage puts a page under another page ("Move a page"). A page cannot go
+// into itself or below itself.
+func (s *Server) movePage(id string, r *http.Request, body []byte) (any, *apiError) {
+	object, e := decodeObject(r, body)
+	if e != nil {
+		return nil, e
+	}
+	n := s.nodes[canonicalID(id)]
+	if n == nil || n.kind != "child_page" {
+		return nil, notFound("page", id)
+	}
+	if e := onlyKeys(object, "body", "parent"); e != nil {
+		return nil, e
+	}
+	var parent map[string]json.RawMessage
+	if json.Unmarshal(object["parent"], &parent) != nil || parent == nil {
+		return nil, invalid("body failed validation: body.parent should be defined.")
+	}
+	if e := onlyKeys(parent, "body.parent", "type", "page_id"); e != nil {
+		return nil, e
+	}
+	var kind, pageID string
+	if json.Unmarshal(parent["type"], &kind) != nil || kind != "page_id" || json.Unmarshal(parent["page_id"], &pageID) != nil || pageID == "" {
+		return nil, invalid("body failed validation: body.parent.page_id should be defined (this mock moves pages only under pages).")
+	}
+	target := s.nodes[canonicalID(pageID)]
+	if target == nil || target.kind != "child_page" {
+		return nil, notFound("page", pageID)
+	}
+	if n.inTrash || target.inTrash {
+		return nil, invalid("Can't edit page that is archived. You must unarchive the page before editing.")
+	}
+	for p := target; p != nil; p = s.nodes[p.parent] {
+		if p.id == n.id {
+			return nil, invalid("A page can't be moved into itself or into one of its own sub pages.")
+		}
+	}
+	if n.parent != target.id {
+		now := s.Now()
+		if old := s.nodes[n.parent]; old != nil {
+			for i, childID := range old.children {
+				if childID == n.id {
+					old.children = append(old.children[:i:i], old.children[i+1:]...)
+					break
+				}
+			}
+			old.edited = now
+		}
+		target.children = append(target.children, n.id)
+		n.parent, n.edited, target.edited = target.id, now, now
+	}
+	return s.pageObject(n), nil
+}
+
 // ---------------------------------------------------------------------------
 // Blocks
 // ---------------------------------------------------------------------------
@@ -897,6 +999,54 @@ func (s *Server) deleteBlock(id string) (any, *apiError) {
 	}
 	n.inTrash = true
 	n.edited = s.Now()
+	return s.blockObject(n), nil
+}
+
+// updateBlock changes the caption of an attachment and, on a file block, the
+// name Notion shows ("Update a block"). The body names the block's type.
+func (s *Server) updateBlock(id string, r *http.Request, body []byte) (any, *apiError) {
+	object, e := decodeObject(r, body)
+	if e != nil {
+		return nil, e
+	}
+	n := s.nodes[canonicalID(id)]
+	if n == nil {
+		return nil, notFound("block", id)
+	}
+	switch n.kind {
+	case "file", "image", "video", "audio", "pdf":
+	default:
+		return nil, invalid("this mock updates only blocks that hold a file, not %s blocks.", n.kind)
+	}
+	if e := onlyKeys(object, "body", n.kind); e != nil {
+		return nil, e
+	}
+	if n.inTrash {
+		return nil, invalid("Can't edit block that is archived. You must unarchive the block before editing.")
+	}
+	var payload map[string]json.RawMessage
+	if json.Unmarshal(object[n.kind], &payload) != nil || payload == nil {
+		return nil, invalid("body failed validation: body.%s should be an object.", n.kind)
+	}
+	allowed := []string{"caption"}
+	if n.kind == "file" && !s.RejectNameUpdate {
+		allowed = append(allowed, "name")
+	}
+	if e := onlyKeys(payload, "body."+n.kind, allowed...); e != nil {
+		return nil, e
+	}
+	caption, name := n.caption, n.name
+	if payload["caption"] != nil {
+		if caption, e = parseRichText(payload["caption"], "body."+n.kind+".caption"); e != nil {
+			return nil, e
+		}
+	}
+	if payload["name"] != nil {
+		if json.Unmarshal(payload["name"], &name) != nil || name == "" || utf16Len(name) > 100 {
+			return nil, invalid("body failed validation: body.file.name.length should be between 1 and 100.")
+		}
+	}
+	n.caption, n.name, n.edited = caption, name, s.Now()
 	return s.blockObject(n), nil
 }
 

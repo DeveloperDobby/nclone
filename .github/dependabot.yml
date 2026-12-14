@@ -1,0 +1,22 @@
+# Dependabot opens a pull request when a GitHub Action or a Go module used
+# here has a new version. CI runs on each one; merge it when CI passes. A
+# new rclone version comes this way too: check its release notes first.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    allow:
+      - dependency-type: direct
+    groups:
+      go-modules:
+        patterns: ["*"]

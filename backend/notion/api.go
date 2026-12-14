@@ -126,17 +126,39 @@ func (u *fileUpload) attached() bool {
 
 type user struct {
 	Name string `json:"name"`
+	Type string `json:"type"` // "bot" for a connection token
 	Bot  struct {
+		Owner struct {
+			Type string `json:"type"` // "workspace" or "user"
+		} `json:"owner"`
+		WorkspaceName   string `json:"workspace_name"`
 		WorkspaceLimits struct {
 			MaxFileUploadSize int64 `json:"max_file_upload_size_in_bytes"`
 		} `json:"workspace_limits"`
 	} `json:"bot"`
 }
 
+type pageProperty struct {
+	Type  string     `json:"type"`
+	Title []richText `json:"title"`
+}
+
 type page struct {
-	ID      string `json:"id"`
-	InTrash bool   `json:"in_trash"`
-	URL     string `json:"url"`
+	ID         string                  `json:"id"`
+	InTrash    bool                    `json:"in_trash"`
+	Archived   bool                    `json:"archived"`
+	URL        string                  `json:"url"`
+	Properties map[string]pageProperty `json:"properties"`
+}
+
+// title returns the text of the page's title property.
+func (p *page) title() string {
+	for _, property := range p.Properties {
+		if property.Type == "title" {
+			return plainText(property.Title)
+		}
+	}
+	return ""
 }
 
 // apiError is an error response from the Notion API.
@@ -368,6 +390,44 @@ func (f *Fs) createChildPage(ctx context.Context, parentID, title string) (strin
 	result := new(page)
 	err := f.call(ctx, retryNever, http.MethodPost, "/v1/pages", nil, request, result)
 	return result.ID, err
+}
+
+// setPageTitle renames a page. Giving a page the title it has changes
+// nothing, so the request is repeated freely.
+func (f *Fs) setPageTitle(ctx context.Context, pageID, title string) error {
+	request := map[string]any{
+		"properties": map[string]any{
+			"title": map[string]any{"title": newRichText(title)},
+		},
+	}
+	return f.call(ctx, retrySafe, http.MethodPatch, "/v1/pages/"+pageID, nil, request, nil)
+}
+
+// movePage puts a page, with everything on it, under another page. Moving a
+// page to where it already is changes nothing, so the request is repeated
+// freely.
+func (f *Fs) movePage(ctx context.Context, pageID, parentID string) error {
+	request := map[string]any{
+		"parent": map[string]any{"type": "page_id", "page_id": parentID},
+	}
+	return f.call(ctx, retrySafe, http.MethodPost, "/v1/pages/"+pageID+"/move", nil, request, nil)
+}
+
+// updateAttachment rewrites the caption of a block that holds a file and,
+// when shownName is not empty, the file name Notion shows on a file block.
+// Writing the same values twice changes nothing, so the request is repeated
+// freely.
+func (f *Fs) updateAttachment(ctx context.Context, blockID, kind, caption, shownName string) (*block, error) {
+	if kind == "" {
+		kind = "file"
+	}
+	payload := map[string]any{"caption": newRichText(caption)}
+	if shownName != "" && kind == "file" {
+		payload["name"] = shownName
+	}
+	result := new(block)
+	err := f.call(ctx, retrySafe, http.MethodPatch, "/v1/blocks/"+blockID, nil, map[string]any{kind: payload}, result)
+	return result, err
 }
 
 // createUpload starts a file upload. parts is 0 for a single part upload.

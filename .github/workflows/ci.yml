@@ -34,6 +34,18 @@ jobs:
       - name: Test with the race detector
         run: go test ./backend/notion -count=1 -race
 
+      - name: Test the program itself (name, version, version --check)
+        run: go test . -count=1
+
+      - name: Check a plain build, the way "go install" makes it
+        run: |
+          go build -o "$RUNNER_TEMP/nclone-plain" .
+          "$RUNNER_TEMP/nclone-plain" version
+          if "$RUNNER_TEMP/nclone-plain" selfupdate --help > /dev/null 2>&1; then
+            echo "selfupdate must not be in any build: it would replace nclone with plain rclone"
+            exit 1
+          fi
+
       - name: Build Linux and Windows binaries
         run: TARGETS="linux/amd64 windows/amd64" bash scripts/build-release.sh v0.0.0-dev
 

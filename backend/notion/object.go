@@ -32,9 +32,13 @@ func (o *Object) Remote() string { return o.remote }
 // ID returns the ID of the block that holds the file
 func (o *Object) ID() string { return o.id }
 
-// Hash is not supported: Notion provides no checksums
+// Hash returns the MD5 checksum kept in the caption. It is "" for a file that
+// has none: one attached by a person, or uploaded by nclone before v0.2.0.
 func (o *Object) Hash(ctx context.Context, t hash.Type) (string, error) {
-	return "", hash.ErrUnsupported
+	if t != hash.MD5 {
+		return "", hash.ErrUnsupported
+	}
+	return o.md5, nil
 }
 
 // Size returns the size in bytes, or -1 for an attachment that was not made
@@ -45,9 +49,21 @@ func (o *Object) Size() int64 { return o.size }
 // block was made when there is none
 func (o *Object) ModTime(ctx context.Context) time.Time { return o.modTime }
 
-// SetModTime cannot change the time in place: rclone uploads the file again
+// SetModTime rewrites the time in the caption; the file is not sent again.
+//
+// An attachment without a caption written by nclone has no time of its own
+// to change, and its caption may be a person's text: rclone uploads such a
+// file again instead, which replaces it.
 func (o *Object) SetModTime(ctx context.Context, modTime time.Time) error {
-	return fs.ErrorCantSetModTimeWithoutDelete
+	if !o.hasMeta {
+		return fs.ErrorCantSetModTime
+	}
+	caption := formatCaption(o.name, o.size, modTime, o.md5)
+	if _, err := o.fs.updateAttachment(ctx, o.id, o.kind, caption, ""); err != nil {
+		return o.fs.explain(err)
+	}
+	o.modTime = captionTime(modTime)
+	return nil
 }
 
 // Storable returns whether this object can be stored
@@ -128,7 +144,8 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		return err
 	}
 	o.urlMu.Lock()
-	o.id, o.size, o.modTime, o.hasMeta = replacement.id, replacement.size, replacement.modTime, replacement.hasMeta
+	o.id, o.kind, o.name = replacement.id, replacement.kind, replacement.name
+	o.size, o.modTime, o.md5, o.hasMeta = replacement.size, replacement.modTime, replacement.md5, replacement.hasMeta
 	o.url, o.urlExpiry = replacement.url, replacement.urlExpiry
 	o.urlMu.Unlock()
 	return nil

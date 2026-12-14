@@ -7,7 +7,9 @@ package notion
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -28,7 +30,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"nclone/internal/notionmock"
+	"github.com/DeveloperDobby/nclone/internal/notionmock"
 )
 
 var testTime = time.Date(2026, 12, 10, 12, 5, 5, 123456789, time.UTC)
@@ -82,6 +84,11 @@ func (e *env) fs(dir string, options ...string) *Fs {
 	f, err := e.open(dir, options...)
 	require.NoError(e.t, err)
 	return f
+}
+
+func md5Hex(data []byte) string {
+	sum := md5.Sum(data)
+	return hex.EncodeToString(sum[:])
 }
 
 func randomBytes(n int) []byte {
@@ -185,7 +192,7 @@ func TestPutListRead(t *testing.T) {
 	require.Len(t, blocks, 1)
 	assert.Equal(t, "file", blocks[0].Kind)
 	assert.Equal(t, "보고서_최종_v2.pdf", blocks[0].Name, "the mock shows the name the way Notion does")
-	assert.Equal(t, name+" · 12345 bytes · 2026-12-10T12:05:05Z", blocks[0].Caption)
+	assert.Equal(t, name+" · 12345 bytes · 2026-12-10T12:05:05Z · md5 "+md5Hex(data), blocks[0].Caption)
 	assert.Equal(t, data, blocks[0].Data)
 
 	// what rclone sees afterwards, through a new Fs
@@ -279,7 +286,7 @@ func TestPagination(t *testing.T) {
 	const total = 250
 	for i := 0; i < total; i++ {
 		name := fmt.Sprintf("file-%03d.txt", i)
-		e.mock.AddHostedFile(e.root, "file", name, []byte(name), formatCaption(name, int64(len(name)), testTime))
+		e.mock.AddHostedFile(e.root, "file", name, []byte(name), formatCaption(name, int64(len(name)), testTime, ""))
 	}
 	f := e.fs("")
 	e.mock.ResetLog()
@@ -452,7 +459,7 @@ func TestNames(t *testing.T) {
 
 func TestDuplicateNames(t *testing.T) {
 	e := newEnv(t)
-	caption := formatCaption("same.txt", 5, testTime)
+	caption := formatCaption("same.txt", 5, testTime, "")
 	first := e.mock.AddHostedFile(e.root, "file", "same.txt", []byte("first"), caption)
 	e.mock.AddHostedFile(e.root, "file", "same.txt", []byte("other"), caption)
 	firstPage := e.mock.AddChildPage(e.root, "dir")
@@ -1252,31 +1259,58 @@ func TestConcurrentPuts(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestCaptionRoundTrip(t *testing.T) {
+	const sum = "0123456789abcdef0123456789abcdef"
 	for _, name := range []string{
 		"plain.txt",
 		"보고서 최종.pdf",
 		"x · 5 bytes · 2020-01-01T00:00:00Z",
 		"x · 5 bytes · 2020-01-01T00:00:00Z · 7 bytes · 2021-01-01T00:00:00Z.txt",
+		"x · 5 bytes · 2020-01-01T00:00:00Z · md5 " + sum,
+		"x · md5 " + sum,
 		" · ",
 		"a/b",
 	} {
 		for _, size := range []int64{1, 12345, 5 << 30} {
-			info := parseCaption(formatCaption(name, size, testTime))
-			assert.True(t, info.hasMeta, name)
-			assert.Equal(t, name, info.name)
-			assert.Equal(t, size, info.size)
-			assert.Equal(t, testTime.Truncate(time.Second), info.modTime)
+			for _, md5sum := range []string{"", sum} {
+				info := parseCaption(formatCaption(name, size, testTime, md5sum))
+				assert.True(t, info.hasMeta, name)
+				assert.Equal(t, name, info.name)
+				assert.Equal(t, size, info.size)
+				assert.Equal(t, testTime.Truncate(time.Second), info.modTime)
+				assert.Equal(t, md5sum, info.md5, name)
+			}
 		}
 	}
+	// a caption written before v0.2.0 has no checksum
+	info := parseCaption("old.txt · 5 bytes · 2026-12-10T12:05:05Z")
+	assert.True(t, info.hasMeta)
+	assert.Equal(t, "old.txt", info.name)
+	assert.Equal(t, "", info.md5)
 	// years that would not fit the format are clamped, so the caption stays readable
 	for _, odd := range []time.Time{time.Date(12345, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(-5, 1, 1, 0, 0, 0, 0, time.UTC), {}} {
-		info := parseCaption(formatCaption("f", 1, odd))
+		info := parseCaption(formatCaption("f", 1, odd, sum))
 		assert.True(t, info.hasMeta, "%v", odd)
 		assert.Equal(t, "f", info.name)
+		assert.Equal(t, sum, info.md5)
 	}
-	for _, foreign := range []string{"", "A caption a person wrote", "report.pdf · 12 bytes", "x · 5 bytes · 2020-01-01T00:00:00Z trailing", "x · -5 bytes · 2020-01-01T00:00:00Z", "x · 5 bytes · 2020-13-01T00:00:00Z"} {
+	for _, foreign := range []string{"", "A caption a person wrote", "report.pdf · 12 bytes", "x · 5 bytes · 2020-01-01T00:00:00Z trailing",
+		"x · -5 bytes · 2020-01-01T00:00:00Z", "x · 5 bytes · 2020-13-01T00:00:00Z",
+		"x · 5 bytes · 2020-01-01T00:00:00Z · md5 " + strings.ToUpper(sum), "x · 5 bytes · 2020-01-01T00:00:00Z · md5 " + sum[:31],
+		"x · 5 bytes · 2020-01-01T00:00:00Z · md5 " + sum + "0"} {
 		assert.False(t, parseCaption(foreign).hasMeta, "%q", foreign)
 	}
+}
+
+func TestTruncateUnits(t *testing.T) {
+	assert.Equal(t, "short.txt", truncateUnits("short.txt", 100))
+	long := truncateUnits(strings.Repeat("가", 150)+".pdf", 100)
+	assert.Equal(t, 100, utf16Len(long))
+	assert.True(t, strings.HasSuffix(long, ".pdf"))
+	emoji := truncateUnits(strings.Repeat("😀", 60)+".png", 100) // two UTF-16 units each
+	assert.LessOrEqual(t, utf16Len(emoji), 100)
+	assert.True(t, strings.HasSuffix(emoji, ".png"))
+	assert.Equal(t, strings.ToValidUTF8(emoji, "?"), emoji)
+	assert.Equal(t, "a_b_c.txt", shownFileName(`a/b\c.txt`))
 }
 
 func TestParsePageID(t *testing.T) {

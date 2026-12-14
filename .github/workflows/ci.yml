@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Check formatting and go.mod
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then echo "not gofmt-ed: $unformatted"; exit 1; fi
+          go mod tidy -diff
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test with the race detector
+        run: go test ./backend/notion -count=1 -race
+
+      - name: Build Linux and Windows binaries
+        run: TARGETS="linux/amd64 windows/amd64" bash scripts/build-release.sh v0.0.0-dev
+
+      - name: Check the Linux binary end to end
+        run: |
+          go build -trimpath -o "$RUNNER_TEMP/notionmock" ./cmd/notionmock
+          unzip -q dist/nclone-v0.0.0-dev-linux-amd64.zip -d "$RUNNER_TEMP"
+          BIN="$RUNNER_TEMP/nclone-v0.0.0-dev-linux-amd64/nclone" MOCK="$RUNNER_TEMP/notionmock" \
+            WANT_VERSION=v0.0.0-dev bash scripts/e2e.sh

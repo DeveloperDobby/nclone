@@ -1,0 +1,5 @@
+# Keep LF line endings in the repository; shell scripts must stay LF even on Windows checkouts.
+* text=auto
+*.sh text eol=lf
+*.go text eol=lf
+*.yml text eol=lf

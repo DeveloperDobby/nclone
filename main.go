@@ -31,7 +31,7 @@ import (
 // name is what the program calls itself.
 const name = "nclone"
 
-// version of nclone, set when building: -ldflags "-X main.version=v0.1.2"
+// version of nclone, set when building: -ldflags "-X main.version=vX.Y.Z"
 var version = "dev"
 
 // showVersion prints what "rclone version" prints, under nclone's name and

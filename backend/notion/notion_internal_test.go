@@ -1049,7 +1049,7 @@ func TestTokenFile(t *testing.T) {
 	}
 
 	// A mistyped path is shown, so that the mistake can be seen, with a hint
-	// when it is not a full path. (This happened: "C/User/..." for "C:\Users\...".)
+	// when it is not a full path, such as "C/User/..." for "C:\Users\...".
 	_, err = e.open("", "token", "", "token_file", "C/User/nobody/notion_token.txt")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `"C/User/nobody/notion_token.txt"`)
@@ -1083,8 +1083,8 @@ func TestTokenHelpSaysWhereToGetOne(t *testing.T) {
 	assert.Contains(t, help["token_file"], "next option", "token_file says where to go to type the token instead")
 }
 
-// A token typed into another option must never be shown back. (This
-// happened: a token given as token_file was printed in the error message.)
+// A token typed into another option, such as token_file, must never be
+// shown back in a message.
 func TestTokenInTheWrongOption(t *testing.T) {
 	e := newEnv(t)
 	tokens := []string{
@@ -1129,7 +1129,7 @@ func TestTokenInTheWrongOption(t *testing.T) {
 }
 
 // The token rclone is using must never end up as an attachment, whatever
-// file it sits in. (This happened once with the token file itself.)
+// file it sits in, the token file itself included.
 func TestNeverUploadsItsOwnToken(t *testing.T) {
 	e := newEnv(t)
 	f := e.fs("")
